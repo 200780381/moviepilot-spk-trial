@@ -35,6 +35,23 @@ def api(path, optional_404=False):
     return json.loads(result) if result is not None else None
 
 
+def create_draft_release(tag, title, body):
+    # Use the ID in the creation response; a just-created draft may not yet
+    # appear in cached tag/list lookups.
+    payload = {'tag_name': tag, 'target_commitish': os.environ['GITHUB_SHA'],
+               'name': title, 'body': body, 'draft': True,
+               'prerelease': False, 'make_latest': 'false'}
+    result = subprocess.run(
+        ['gh', 'api', f'repos/{REPOSITORY}/releases', '--method', 'POST', '--input', '-'],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=180)
+    if result.returncode:
+        raise RuntimeError('Draft creation failed: ' + result.stderr[-1200:])
+    release = json.loads(result.stdout)
+    if not release.get('id') or not release.get('draft') or release.get('tag_name') != tag:
+        raise RuntimeError('Unexpected draft creation response')
+    return release
+
+
 def fetch_bytes(url, limit=4 * 1024 * 1024):
     request = urllib.request.Request(url, headers={'User-Agent': 'Lifer-SPK-Automation/1'})
     for attempt in range(3):
@@ -297,11 +314,8 @@ def publish():
             'This artifact is intended for a self-hosted package feed; NAS installation/runtime have not been tested.\n'
             'Upstream software and packaging retain their original licenses.\n', encoding='utf-8')
         if not existing:
-            gh('release', 'create', tag, '--repo', REPOSITORY, '--draft', '--target', os.environ['GITHUB_SHA'],
-               '--title', f'{package_id} {entry["version"]} · x86_64', '--notes-file', str(notes))
-            existing = find_release(tag)
-            if not existing or not existing['draft']:
-                raise RuntimeError('New draft release is unavailable; retained artifacts for retry')
+            existing = create_draft_release(tag, f'{package_id} {entry["version"]} · x86_64',
+                                            notes.read_text(encoding='utf-8'))
         gh('release', 'upload', tag, str(spk), str(manifest_path), str(manifest_path.parent / 'SHA256SUMS'),
            '--repo', REPOSITORY, '--clobber')
         uploaded = api(f'repos/{REPOSITORY}/releases/{existing["id"]}')
