@@ -1,0 +1,222 @@
+name: Lifer packages - automatic build and publish
+
+on:
+  schedule:
+    # 02:23, 08:23, 14:23 and 20:23 Asia/Shanghai.
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      bootstrap_trial:
+        description: Reuse the already verified MoviePilot 3.2.18 trial artifact once
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: lifer-packages-auto
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      moviepilot_needed: ${{ steps.resolve.outputs.moviepilot_needed }}
+      moviepilot_version: ${{ steps.resolve.outputs.moviepilot_version }}
+      moviepilot_tag: ${{ steps.resolve.outputs.moviepilot_tag }}
+      moviepilot_bootstrap: ${{ steps.resolve.outputs.moviepilot_bootstrap }}
+      tailscale_needed: ${{ steps.resolve.outputs.tailscale_needed }}
+      tailscale_version: ${{ steps.resolve.outputs.tailscale_version }}
+      tailscale_tag: ${{ steps.resolve.outputs.tailscale_tag }}
+      tailscale_url: ${{ steps.resolve.outputs.tailscale_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - name: Resolve allowlisted versions and existing releases
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_TRIAL: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_trial || false }}
+        run: python3 automation/packages.py resolve
+
+  moviepilot:
+    needs: resolve
+    if: needs.resolve.outputs.moviepilot_needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.resolve.outputs.moviepilot_version }}
+      TAG: ${{ needs.resolve.outputs.moviepilot_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7, node24
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true'
+        with:
+          node-version: '22'
+      - name: Retrieve the verified trial artifact
+        if: needs.resolve.outputs.moviepilot_bootstrap == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          name: MoviePilot-trial-3.2.18-x86_64-DSM7.2
+          run-id: 46641506494
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: bootstrap
+          digest-mismatch: error
+      - name: Restore the verified candidate package and its reports
+        if: needs.resolve.outputs.moviepilot_bootstrap == 'true'
+        run: |
+          set -euo pipefail
+          test "$VERSION" = '3.2.18'
+          mkdir -p dist/7.2/x86_64 reports/7.2/x86_64
+          cp bootstrap/dist/7.2/x86_64/*.spk dist/7.2/x86_64/
+          if [ -d bootstrap/reports/7.2/x86_64 ]; then
+            cp -a bootstrap/reports/7.2/x86_64/. reports/7.2/x86_64/
+          fi
+          (cd bootstrap && sha256sum -c trial-metrics/SHA256SUMS)
+      - name: Check and compile native Python dependencies with spksrc
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true'
+        run: bash scripts/test_python_crosscompile.sh x64 7.2 "$VERSION"
+      - name: Resolve the exact PyAV build image
+        id: pyav-image
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true'
+        run: |
+          set -euo pipefail
+          docker pull quay.io/pypa/manylinux_2_28_x86_64:latest
+          image="$(docker image inspect --format '{{index .RepoDigests 0}}' quay.io/pypa/manylinux_2_28_x86_64:latest)"
+          [[ "$image" =~ ^quay\.io/pypa/manylinux_2_28_x86_64@sha256:[0-9a-f]{64}$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=${image##*@sha256:}" >> "$GITHUB_OUTPUT"
+      - name: Restore the exact PyAV wheel cache
+        id: pyav-cache
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6, node24
+        with:
+          path: native-plugin-wheels
+          key: pyav-dsm7.2-x86_64-cp314-av12.3.0-ffmpeg6.1.2-${{ steps.pyav-image.outputs.digest }}-${{ hashFiles('scripts/test_pyav.sh') }}
+      - name: Build the PyAV wheel on a cache miss
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true' && steps.pyav-cache.outputs.cache-hit != 'true'
+        env:
+          PYAV_IMAGE: ${{ steps.pyav-image.outputs.image }}
+        run: |
+          set -euo pipefail
+          mkdir -p pyav-test native-plugin-wheels
+          docker run --rm -v "$PWD:/repo:ro" -v "$PWD/pyav-test:/work" \
+            "$PYAV_IMAGE" bash /repo/scripts/test_pyav.sh
+          cp pyav-test/pyav-report/av-12.3.0-*.whl native-plugin-wheels/
+          cp pyav-test/pyav-report/build.log native-plugin-wheels/BUILD-REPORT.txt
+          (cd native-plugin-wheels && sha256sum av-12.3.0-*.whl > SHA256SUMS)
+      - name: Validate the wheel checksum, import and audio decoding
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true'
+        env:
+          PYAV_IMAGE: ${{ steps.pyav-image.outputs.image }}
+        run: |
+          set -euo pipefail
+          (cd native-plugin-wheels && sha256sum -c SHA256SUMS)
+          cat > "$RUNNER_TEMP/pyav-smoke.py" <<'PY'
+          import av
+          import io
+          import wave
+          assert av.__version__ == '12.3.0', av.__version__
+          data = io.BytesIO()
+          with wave.open(data, 'wb') as output:
+              output.setnchannels(1)
+              output.setsampwidth(2)
+              output.setframerate(16000)
+              output.writeframes(b'\0\0' * 16000)
+          data.seek(0)
+          with av.open(data) as media:
+              samples = sum(frame.samples for frame in media.decode(audio=0))
+          assert samples == 16000, samples
+          print('PYAV_IMPORT_AND_AUDIO_DECODE_OK', av.__version__, samples)
+          PY
+          docker run --rm -v "$PWD/native-plugin-wheels:/wheels:ro" \
+            -v "$RUNNER_TEMP/pyav-smoke.py:/tmp/pyav-smoke.py:ro" "$PYAV_IMAGE" \
+            bash -euc '/opt/python/cp314-cp314/bin/python -m pip install --no-deps /wheels/av-12.3.0-*.whl; /opt/python/cp314-cp314/bin/python /tmp/pyav-smoke.py'
+      - name: Assemble and validate a newly built SPK
+        if: needs.resolve.outputs.moviepilot_bootstrap != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/build_moviepilot.sh "$VERSION" x86_64 7.2
+      - name: Prepare the immutable MoviePilot release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_BUILD_RUN_ID: ${{ needs.resolve.outputs.moviepilot_bootstrap == 'true' && '46641506494' || github.run_id }}
+        run: python3 automation/packages.py prepare-moviepilot
+      - name: Save MoviePilot release input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
+        with:
+          name: lifer-publish-MoviePilot
+          path: publish/MoviePilot/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: Save diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
+        with:
+          name: lifer-reports-MoviePilot-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            reports/7.2/x86_64/
+            cross-wheels-7.2/dependency-report.json
+            cross-wheels-7.2/spksrc-candidates.txt
+            pyav-test/pyav-report/build.log
+
+  tailscale:
+    needs: resolve
+    if: needs.resolve.outputs.tailscale_needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.resolve.outputs.tailscale_version }}
+      TAG: ${{ needs.resolve.outputs.tailscale_tag }}
+      TAILSCALE_URL: ${{ needs.resolve.outputs.tailscale_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - name: Download and verify the official Tailscale stable SPK
+        run: python3 automation/packages.py fetch-tailscale
+      - name: Save Tailscale release input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, node24
+        with:
+          name: lifer-publish-Tailscale
+          path: publish/Tailscale/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, moviepilot, tailscale]
+    if: >-
+      ${{ always() && needs.resolve.result == 'success' &&
+          (needs.moviepilot.result == 'success' || needs.tailscale.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
+        with:
+          persist-credentials: false
+      - name: Retrieve successful package release inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8, node24
+        with:
+          pattern: lifer-publish-*
+          path: release-inputs
+          merge-multiple: false
+          digest-mismatch: error
+      - name: Publish complete immutable package releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 automation/packages.py publish
