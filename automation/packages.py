@@ -129,8 +129,24 @@ def inspect_spk(path, package_id, version=None):
     return info, sha.hexdigest(), bool(checksum), build_metadata
 
 
-def published_release(tag):
+def find_release(tag):
     release = api(f'repos/{REPOSITORY}/releases/tags/{tag}', optional_404=True)
+    if release is not None:
+        return release
+    # The tag endpoint can hide drafts even from the workflow token. List releases
+    # to resume an existing draft instead of creating duplicate draft releases.
+    for page in range(1, 6):
+        rows = api(f'repos/{REPOSITORY}/releases?per_page=100&page={page}')
+        match = next((row for row in rows if row['tag_name'] == tag), None)
+        if match is not None:
+            return match
+        if len(rows) < 100:
+            break
+    return None
+
+
+def published_release(tag):
+    release = find_release(tag)
     if release is None or release['draft']:
         return None
     names = {asset['name'] for asset in release['assets']}
@@ -264,7 +280,7 @@ def publish():
         info, payload_sha, _, _ = inspect_spk(spk, package_id, entry['version'])
         if digest(spk) != entry['sha256'] or payload_sha != entry['payload_sha256'] or spk.stat().st_size != entry['size_bytes']:
             raise ValueError('Publication artifact integrity mismatch')
-        existing = api(f'repos/{REPOSITORY}/releases/tags/{tag}', optional_404=True)
+        existing = find_release(tag)
         if existing and not existing['draft']:
             remote_asset = next((a for a in existing['assets'] if a['name'] == 'manifest.json'), None)
             if not remote_asset:
@@ -283,9 +299,12 @@ def publish():
         if not existing:
             gh('release', 'create', tag, '--repo', REPOSITORY, '--draft', '--target', os.environ['GITHUB_SHA'],
                '--title', f'{package_id} {entry["version"]} · x86_64', '--notes-file', str(notes))
+            existing = find_release(tag)
+            if not existing or not existing['draft']:
+                raise RuntimeError('New draft release is unavailable; retained artifacts for retry')
         gh('release', 'upload', tag, str(spk), str(manifest_path), str(manifest_path.parent / 'SHA256SUMS'),
            '--repo', REPOSITORY, '--clobber')
-        uploaded = api(f'repos/{REPOSITORY}/releases/tags/{tag}')
+        uploaded = api(f'repos/{REPOSITORY}/releases/{existing["id"]}')
         assets = {asset['name']: asset for asset in uploaded['assets']}
         if set(assets) != {spk.name, 'manifest.json', 'SHA256SUMS'} or assets[spk.name]['size'] != spk.stat().st_size:
             raise RuntimeError('Draft asset verification failed; draft retained for retry')
