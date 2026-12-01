@@ -1,0 +1,93 @@
+name: MoviePilot trial - x86_64 DSM 7.2
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: MoviePilot release version without v
+        required: true
+        default: '3.2.18'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moviepilot-trial
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Start runner resource sampling
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p trial-metrics
+          date -u +%FT%TZ > trial-metrics/started-at.txt
+          nproc > trial-metrics/cpu-count.txt
+          free -b > trial-metrics/memory-start.txt
+          df -B1 / > trial-metrics/disk-start.txt
+          RUNNER_TRACKING_ID='' nohup python3 .trial/measure_runner.py sample trial-metrics > trial-metrics/sampler.log 2>&1 &
+          echo $! > trial-metrics/sampler.pid
+      - name: Compile native Python dependencies with spksrc
+        run: |
+          /usr/bin/time -v -o trial-metrics/cross-time.txt \
+            bash scripts/test_python_crosscompile.sh x64 7.2 "$VERSION"
+      - name: Build and test the PyAV wheel
+        run: |
+          set -euo pipefail
+          mkdir -p pyav-test native-plugin-wheels
+          /usr/bin/time -v -o trial-metrics/pyav-time.txt \
+            docker run --rm -v "$PWD:/repo:ro" -v "$PWD/pyav-test:/work" \
+            quay.io/pypa/manylinux_2_28_x86_64:latest bash /repo/scripts/test_pyav.sh
+          cp pyav-test/pyav-report/av-12.3.0-*.whl native-plugin-wheels/
+      - name: Assemble and validate the SPK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v -o trial-metrics/package-time.txt \
+            bash scripts/build_moviepilot.sh "$VERSION" x86_64 7.2
+          spk="dist/7.2/x86_64/MoviePilot_v${VERSION}_x86_64-Python3.14-DSM7.2.spk"
+          test -s "$spk"
+          tar -xOf "$spk" INFO > trial-metrics/SPK-INFO.txt
+          grep -qx 'package="MoviePilot"' trial-metrics/SPK-INFO.txt
+          grep -qx "version=\"${VERSION}\"" trial-metrics/SPK-INFO.txt
+          grep '^arch=' trial-metrics/SPK-INFO.txt | grep -qw apollolake
+          sha256sum "$spk" > trial-metrics/SHA256SUMS
+          stat --printf='%s\n' "$spk" > trial-metrics/spk-size-bytes.txt
+      - name: Finish resource measurements
+        if: always()
+        run: |
+          if [ -f trial-metrics/sampler.pid ]; then
+            kill "$(cat trial-metrics/sampler.pid)" 2>/dev/null || true
+          fi
+          python3 .trial/measure_runner.py summary trial-metrics
+          free -b > trial-metrics/memory-end.txt
+          df -B1 / > trial-metrics/disk-end.txt
+      - name: Save candidate SPK and build reports
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: MoviePilot-trial-${{ inputs.version }}-x86_64-DSM7.2
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/7.2/x86_64/*.spk
+            reports/7.2/x86_64/
+            cross-wheels-7.2/dependency-report.json
+            cross-wheels-7.2/spksrc-candidates.txt
+            pyav-test/pyav-report/build.log
+            trial-metrics/
