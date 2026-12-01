@@ -37,6 +37,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7, node24
         with:
           persist-credentials: false
+      - name: Validate package sync safeguards
+        run: python3 -m unittest discover -s deploy -p test_sync.py
       - name: Resolve allowlisted versions and existing releases
         id: resolve
         env:
