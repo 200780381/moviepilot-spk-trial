@@ -16,17 +16,17 @@
 
 ## 查看与操作
 
-- [自动工作流](../../actions/workflows/packages-auto.yml)
-- [安装包与清单](../../releases)
+- [自动工作流](https://github.com/200780381/moviepilot-spk-trial/actions/workflows/packages-auto.yml)
+- [安装包与清单](https://github.com/200780381/moviepilot-spk-trial/releases)
 - [自动化代码和规则](automation/)
-- [首次成功构建](../../actions/runs/46641506494)
+- [首次成功构建](https://github.com/200780381/moviepilot-spk-trial/actions/runs/46641506494)
 
 旧的单次构建工作流仅保留为手动诊断入口。安装包放在Release/Actions产物中，不提交到Git源码。
 本地部署地址和管理凭据由NAS维护，不放入此公开仓库。
 
 ## 验证范围
 
-当前已经验证云端构建、官方包摘要、发布、版本去重等流程。
+当前已经验证云端构建、官方包摘要、发布、版本去重、NAS拉取校验、索引刷新及套件中心源注册。图标和分段下载也已检查。
 目标包为候选安装包，构建通过不等于在所有DSM版本上完成了安装、升级及运行验收。
 自动分发流程拒绝声明silent_upgrade的包，保持应用升级与构建分发分离。
 
