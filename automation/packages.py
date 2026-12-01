@@ -112,6 +112,8 @@ def inspect_spk(path, package_id, version=None):
             raise ValueError('SPK metadata or payload is missing')
         text = archive.extractfile(info_member).read().decode('utf-8')
         info = dict(re.findall(r'^([A-Za-z0-9_]+)\s*=\s*"([^\r\n]*)"\s*$', text, re.M))
+        if info.get('silent_upgrade', '').lower() in {'yes', 'true', '1'}:
+            raise ValueError('Silent NAS application upgrades are not enabled for this feed')
         if info.get('package') != package_id:
             raise ValueError('SPK package ID mismatch')
         if version and info.get('version') != version:
