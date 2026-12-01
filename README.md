@@ -1,3 +1,18 @@
+# MoviePilot Actions 构建试验
+
+本仓库用于一次手动触发的 x86_64 / DSM 7.2 基线候选 SPK 构建，来源为 tbc0309/moviepilot-spk。
+
+- 唯一工作流：`MoviePilot trial - x86_64 DSM 7.2`，仅支持手动触发。
+- 运行记录：https://github.com/200780381/moviepilot-spk-trial/actions/runs/46641506494
+- 构建版本：MoviePilot 3.2.18。
+- 候选 SPK、依赖检查和资源采样报告保存为 Actions artifact，保留 7 天。
+- 无定时构建、无正式 Release 发布；没有连接或修改 NAS。
+- 构建成功不等于在 DSM 7.4.1 上的安装、升级及运行验收通过。
+
+下方保留上游项目说明；其中上游的批量构建和 Release 流程不代表本试验仓库已启用。
+
+---
+
 # MoviePilot 群晖套件
 
 [![构建状态](https://github.com/tbc0309/moviepilot-spk/actions/workflows/build.yml/badge.svg)](https://github.com/tbc0309/moviepilot-spk/actions/workflows/build.yml)
